@@ -1,0 +1,8 @@
+.env
+*.session
+*.session-journal
+dataset/
+.venv/
+__pycache__/
+*.py[cod]
+*.db
