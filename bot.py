@@ -506,11 +506,19 @@ async def process_signal_post(
     if ORDER_TYPE == "LIMIT" and STALE_LIMIT_CANCEL_SECONDS > 0 and status in ("EXECUTED", "DRY_RUN_SENT"):
         state.schedule_limit_cancel(msg_id, symbol, time.time() + STALE_LIMIT_CANCEL_SECONDS)
     detail_line = f"\nShark response: {resp_preview}" if resp_preview else ""
+    shark_order_id = None
+    shark_lev = None
+    locked_margin = None
     if res["ok"] and res["mode"] == "LIVE":
         try:
             rd = json.loads(res["response_text"])
             if isinstance(rd, dict) and rd.get("id") is not None:
+                shark_order_id = str(rd.get("id"))
                 lev = rd.get("leverage")
+                if isinstance(lev, (int, float)):
+                    shark_lev = float(lev)
+                if isinstance(rd.get("lockedMarginInMarginAsset"), (int, float)):
+                    locked_margin = float(rd["lockedMarginInMarginAsset"])
                 lev_warn = " [HIGH LEV!]" if isinstance(lev, (int, float)) and lev > 25 else ""
                 detail_line = (
                     f"\nOrder ID: {rd.get('id')} | Link: {rd.get('linkType')}\n"
@@ -519,6 +527,42 @@ async def process_signal_post(
                 )
         except ValueError:
             pass
+    if status in ("EXECUTED", "DRY_RUN_SENT"):
+        state.record_trade(
+            message_id=msg_id,
+            symbol=symbol,
+            side=payload["side"],
+            order_type=payload["type"],
+            margin_asset=payload["marginAsset"],
+            dry_run=(status == "DRY_RUN_SENT"),
+            entry_price=float(payload.get("price") or sig.entry),
+            stop_loss=float(payload["stopLossPrice"]),
+            take_profit=float(payload["takeProfitPrice"]),
+            quantity=float(payload["quantity"]),
+            notional_usdt=sizing.get("notional_usdt"),
+            notional_inr=sizing.get("notional_inr_est"),
+            est_risk_usdt=sizing.get("est_loss_at_sl_usdt"),
+            sl_pct=metrics.get("sl_pct"),
+            rr_target=metrics.get("rr"),
+            chart_live_price=sig.live_price,
+            shark_live_price=sizing.get("shark_live_price"),
+            live_drift_pct=sizing.get("live_drift_pct"),
+            live_drift_r=sizing.get("live_drift_r"),
+            price_basis=sig.price_basis,
+            confidence=sig.confidence,
+            leverage=shark_lev,
+            shark_order_id=shark_order_id,
+            locked_margin=locked_margin,
+            maker_fee_meta=float(sizing["meta_maker_fee"]) if sizing.get("meta_maker_fee") is not None else None,
+            taker_fee_meta=float(sizing["meta_taker_fee"]) if sizing.get("meta_taker_fee") is not None else None,
+            capped_by_max_notional=bool(sizing.get("capped_by_max_notional")),
+        )
+        state.record_trade_event(
+            root_msg_id=msg_id,
+            event_type="ORDER_PLACED",
+            tags=status,
+            detail=f"{symbol} {payload['side']} qty={payload['quantity']} entry={payload.get('price') or sig.entry}",
+        )
     await send_photo_or_text(img_path, f"{summary}\n\n{headline}{detail_line}")
     print(f"[auto] msg={msg_id} {symbol} -> {status} ({note[:140]})")
     return status
@@ -803,6 +847,17 @@ async def run_live() -> None:
                     if reply_ctx:
                         tags = classify_reply_update(caption)
                         tag_str = "+".join(tags) if tags else "UPDATE"
+                        if root_msg_id is not None:
+                            state.record_trade_event(
+                                root_msg_id=root_msg_id,
+                                reply_msg_id=msg.id,
+                                event_type="REPLY_UPDATE",
+                                tags=tag_str,
+                                detail=reply_ctx,
+                                raw_text=caption[:500],
+                            )
+                            if tags:
+                                state.apply_trade_outcome(root_msg_id, tags)
                         if root_msg_id is not None and any(t in ("TARGET_DONE", "SL_HIT") for t in tags):
                             if state.cancel_pending_limit(
                                 root_msg_id,
@@ -847,17 +902,28 @@ async def run_live() -> None:
             waiting_caption_since.pop(msg.id, None)
             if msg.reply_to_msg_id and caption:
                 tags = classify_reply_update(caption)
-                if any(t in ("TARGET_DONE", "SL_HIT") for t in tags):
+                if tags:
                     _, root_msg_id = await _resolve_reply(state, msg)
-                    if root_msg_id is not None and state.cancel_pending_limit(
-                        root_msg_id,
-                        "SKIPPED_TRADE_CLOSED",
-                        f"photo reply #{msg.id}: {'+'.join(tags)}",
-                    ):
-                        print(
-                            f"[auto_cancel_skip] cleared pending 30m cancel for #{root_msg_id} ({'+'.join(tags)})",
-                            flush=True,
+                    if root_msg_id is not None:
+                        tag_str = "+".join(tags)
+                        state.record_trade_event(
+                            root_msg_id=root_msg_id,
+                            reply_msg_id=msg.id,
+                            event_type="REPLY_UPDATE",
+                            tags=tag_str,
+                            detail="photo_reply",
+                            raw_text=caption[:500],
                         )
+                        state.apply_trade_outcome(root_msg_id, tags)
+                        if any(t in ("TARGET_DONE", "SL_HIT") for t in tags) and state.cancel_pending_limit(
+                            root_msg_id,
+                            "SKIPPED_TRADE_CLOSED",
+                            f"photo reply #{msg.id}: {tag_str}",
+                        ):
+                            print(
+                                f"[auto_cancel_skip] cleared pending 30m cancel for #{root_msg_id} ({tag_str})",
+                                flush=True,
+                            )
             cap_prev = caption.replace("\n", " ")[:80]
             print(
                 f"[recv:{source}] msg={msg.id} age={age_s:.1f}s photo=True caption={cap_prev!r}",
@@ -928,6 +994,14 @@ async def run_live() -> None:
                             f"{res['mode']} code={res['status_code']} err={res['error']} {res['response_text']}"
                         )
                         state.mark_limit_cancel(mid, c_status, c_note[:300])
+                        state.record_trade_event(
+                            root_msg_id=mid,
+                            event_type="AUTO_CANCEL_30M",
+                            tags=c_status,
+                            detail=c_note[:300],
+                        )
+                        if c_status in ("CANCELLED", "DRY_RUN_CANCELLED"):
+                            state.apply_trade_outcome(mid, ["AUTO_CANCEL_30M"])
                         print(f"[auto_cancel] msg={mid} {sym} -> {c_status} ({c_note[:120]})", flush=True)
                         await send_text(
                             f"[AUTO-CANCEL {STALE_LIMIT_CANCEL_SECONDS // 60}m] Msg #{mid} | {sym} -> {c_status}"

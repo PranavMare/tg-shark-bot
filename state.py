@@ -11,6 +11,8 @@ class BotState:
         self.db_path = db_path
         self.conn = sqlite3.connect(str(db_path))
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
 
     def _init_schema(self):
@@ -37,6 +39,61 @@ class BotState:
             );
             CREATE INDEX IF NOT EXISTS idx_limit_cancels_due
                 ON limit_cancels(status, cancel_after_ts);
+            CREATE TABLE IF NOT EXISTS trades (
+                message_id INTEGER PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                order_type TEXT NOT NULL,
+                margin_asset TEXT NOT NULL,
+                dry_run INTEGER NOT NULL,
+                opened_ts REAL NOT NULL,
+                entry_price REAL NOT NULL,
+                stop_loss REAL NOT NULL,
+                take_profit REAL NOT NULL,
+                quantity REAL NOT NULL,
+                notional_usdt REAL,
+                notional_inr REAL,
+                est_risk_usdt REAL,
+                sl_pct REAL,
+                rr_target REAL,
+                chart_live_price REAL,
+                shark_live_price REAL,
+                live_drift_pct REAL,
+                live_drift_r REAL,
+                price_basis TEXT,
+                confidence TEXT,
+                leverage REAL,
+                shark_order_id TEXT,
+                locked_margin REAL,
+                maker_fee_meta REAL,
+                taker_fee_meta REAL,
+                capped_by_max_notional INTEGER DEFAULT 0,
+                order_status TEXT NOT NULL DEFAULT 'OPEN',
+                outcome TEXT NOT NULL DEFAULT 'PENDING',
+                est_pnl_usdt REAL,
+                est_pnl_r REAL,
+                realized_pnl_usdt REAL,
+                actual_entry_price REAL,
+                actual_exit_price REAL,
+                closed_ts REAL,
+                updated_ts REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_trades_sym_ts
+                ON trades(symbol, opened_ts);
+            CREATE INDEX IF NOT EXISTS idx_trades_outcome
+                ON trades(outcome, order_status);
+            CREATE TABLE IF NOT EXISTS trade_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                root_msg_id INTEGER NOT NULL,
+                reply_msg_id INTEGER,
+                event_ts REAL NOT NULL,
+                event_type TEXT NOT NULL,
+                tags TEXT,
+                detail TEXT,
+                raw_text TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_events_root
+                ON trade_events(root_msg_id, event_ts);
             """
         )
         self.conn.commit()
@@ -160,6 +217,169 @@ class BotState:
         )
         self.conn.commit()
         return cur.rowcount > 0
+
+    def record_trade(
+        self,
+        *,
+        message_id: int,
+        symbol: str,
+        side: str,
+        order_type: str,
+        margin_asset: str,
+        dry_run: bool,
+        entry_price: float,
+        stop_loss: float,
+        take_profit: float,
+        quantity: float,
+        notional_usdt: float | None = None,
+        notional_inr: float | None = None,
+        est_risk_usdt: float | None = None,
+        sl_pct: float | None = None,
+        rr_target: float | None = None,
+        chart_live_price: float | None = None,
+        shark_live_price: float | None = None,
+        live_drift_pct: float | None = None,
+        live_drift_r: float | None = None,
+        price_basis: str | None = None,
+        confidence: str | None = None,
+        leverage: float | None = None,
+        shark_order_id: str | None = None,
+        locked_margin: float | None = None,
+        maker_fee_meta: float | None = None,
+        taker_fee_meta: float | None = None,
+        capped_by_max_notional: bool = False,
+        ts: float | None = None,
+    ) -> None:
+        now = time.time() if ts is None else ts
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO trades (
+                message_id, symbol, side, order_type, margin_asset, dry_run,
+                opened_ts, entry_price, stop_loss, take_profit, quantity,
+                notional_usdt, notional_inr, est_risk_usdt, sl_pct, rr_target,
+                chart_live_price, shark_live_price, live_drift_pct, live_drift_r,
+                price_basis, confidence, leverage, shark_order_id, locked_margin,
+                maker_fee_meta, taker_fee_meta, capped_by_max_notional,
+                order_status, outcome, updated_ts
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                'OPEN', 'PENDING', ?
+            )
+            """,
+            (
+                message_id, symbol, side, order_type, margin_asset, 1 if dry_run else 0,
+                now, entry_price, stop_loss, take_profit, quantity,
+                notional_usdt, notional_inr, est_risk_usdt, sl_pct, rr_target,
+                chart_live_price, shark_live_price, live_drift_pct, live_drift_r,
+                price_basis, confidence, leverage, shark_order_id, locked_margin,
+                maker_fee_meta, taker_fee_meta, 1 if capped_by_max_notional else 0,
+                now,
+            ),
+        )
+        self.conn.commit()
+
+    def record_trade_event(
+        self,
+        root_msg_id: int,
+        event_type: str,
+        tags: str = "",
+        detail: str = "",
+        raw_text: str = "",
+        reply_msg_id: int | None = None,
+        event_ts: float | None = None,
+    ) -> None:
+        now = time.time() if event_ts is None else event_ts
+        self.conn.execute(
+            """
+            INSERT INTO trade_events
+                (root_msg_id, reply_msg_id, event_ts, event_type, tags, detail, raw_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (root_msg_id, reply_msg_id, now, event_type, tags, detail, raw_text),
+        )
+        self.conn.commit()
+
+    def apply_trade_outcome(
+        self,
+        root_msg_id: int,
+        tags: list[str],
+        event_ts: float | None = None,
+    ) -> None:
+        row = self.conn.execute(
+            "SELECT * FROM trades WHERE message_id = ?", (root_msg_id,)
+        ).fetchone()
+        if row is None:
+            return
+        now = time.time() if event_ts is None else event_ts
+        tag_set = set(tags)
+
+        if "AUTO_CANCEL_30M" in tag_set and row["order_status"] == "OPEN":
+            self.conn.execute(
+                """
+                UPDATE trades
+                SET order_status = 'CANCELLED_30M', outcome = 'CANCELLED_30M',
+                    est_pnl_usdt = 0.0, est_pnl_r = 0.0, closed_ts = ?, updated_ts = ?
+                WHERE message_id = ?
+                """,
+                (now, now, root_msg_id),
+            )
+            self.conn.commit()
+            return
+
+        if "TARGET_DONE" in tag_set:
+            pnl_usdt = round(
+                float(row["quantity"]) * abs(float(row["take_profit"]) - float(row["entry_price"])),
+                4,
+            )
+            pnl_r = row["rr_target"]
+            self.conn.execute(
+                """
+                UPDATE trades
+                SET order_status = 'CLOSED', outcome = 'TARGET_DONE',
+                    est_pnl_usdt = ?, est_pnl_r = ?, closed_ts = ?, updated_ts = ?
+                WHERE message_id = ?
+                """,
+                (pnl_usdt, pnl_r, now, now, root_msg_id),
+            )
+            self.conn.commit()
+            return
+
+        if "SL_HIT" in tag_set:
+            if row["outcome"] == "SL_TO_COST":
+                outcome, pnl_usdt, pnl_r = "BREAKEVEN", 0.0, 0.0
+            else:
+                outcome = "SL_HIT"
+                pnl_usdt = -round(float(row["est_risk_usdt"] or 0.0), 4)
+                pnl_r = -1.0
+            self.conn.execute(
+                """
+                UPDATE trades
+                SET order_status = 'CLOSED', outcome = ?,
+                    est_pnl_usdt = ?, est_pnl_r = ?, closed_ts = ?, updated_ts = ?
+                WHERE message_id = ?
+                """,
+                (outcome, pnl_usdt, pnl_r, now, now, root_msg_id),
+            )
+            self.conn.commit()
+            return
+
+        if "SL_TO_COST" in tag_set and row["order_status"] != "CLOSED":
+            self.conn.execute(
+                "UPDATE trades SET outcome = 'SL_TO_COST', updated_ts = ? WHERE message_id = ?",
+                (now, root_msg_id),
+            )
+            self.conn.commit()
+        elif "PARTIAL_PROFIT" in tag_set and row["order_status"] != "CLOSED" and row["outcome"] == "PENDING":
+            self.conn.execute(
+                "UPDATE trades SET outcome = 'PARTIAL_PROFIT', updated_ts = ? WHERE message_id = ?",
+                (now, root_msg_id),
+            )
+            self.conn.commit()
 
     def close(self):
         self.conn.close()
