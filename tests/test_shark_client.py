@@ -45,3 +45,97 @@ def test_state_limit_cancels_lifecycle(tmp_path):
     assert state.cancel_pending_limit(102, "SKIPPED_TRADE_CLOSED", "TARGET_DONE") is False
     assert state.due_limit_cancels(now_ts=now + 3600) == []
     state.close()
+
+
+def test_move_sl_to_cost_short_updates_order(monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("ALLOWED_SYMBOLS", "")
+    monkeypatch.setenv("SHARK_API_KEY", "k")
+    monkeypatch.setenv("SHARK_API_SECRET", "s")
+
+    calls = []
+
+    def fake_signed(method, endpoint, payload=None, timeout_s=10.0):
+        calls.append((method, endpoint, payload))
+        if endpoint == "/v1/positions/OPEN":
+            return [{"contractPair": "XAUUSDT", "positionType": "SHORT", "entryPrice": 3600.0}]
+        if endpoint == "/v1/order/open-orders":
+            return [
+                {
+                    "symbol": "XAUUSDT",
+                    "subType": "STOP_LOSS",
+                    "clientOrderId": "sl-cid-1",
+                    "stopPrice": 3620.0,
+                    "curMarketPrice": 3585.0,
+                }
+            ]
+        if endpoint == "/v1/order/edit-order":
+            return {"status": "ok", **payload}
+        return {}
+
+    monkeypatch.setattr(shark_client, "_signed_request", fake_signed)
+    res = shark_client.move_sl_to_cost("XAUUSDT", "SELL", price_precision=2)
+    assert res["ok"] is True
+    assert res["skipped"] is False
+    assert res["old_sl"] == 3620.0
+    assert res["new_sl"] == 3600.0
+    assert calls[-1][0] == "PATCH"
+    assert calls[-1][2]["clientOrderId"] == "sl-cid-1"
+    assert calls[-1][2]["stopPrice"] == 3600.0
+
+
+def test_move_sl_to_cost_skips_when_already_at_cost(monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("SHARK_API_KEY", "k")
+    monkeypatch.setenv("SHARK_API_SECRET", "s")
+
+    def fake_signed(method, endpoint, payload=None, timeout_s=10.0):
+        if endpoint == "/v1/positions/OPEN":
+            return [{"contractPair": "XAGUSDT", "positionType": "SHORT", "entryPrice": 41.32}]
+        if endpoint == "/v1/order/open-orders":
+            return [
+                {
+                    "symbol": "XAGUSDT",
+                    "subType": "STOP_LOSS",
+                    "clientOrderId": "sl-cid-2",
+                    "stopPrice": 41.32,
+                    "curMarketPrice": 41.0,
+                }
+            ]
+        raise AssertionError(f"Unexpected call: {endpoint}")
+
+    monkeypatch.setattr(shark_client, "_signed_request", fake_signed)
+    res = shark_client.move_sl_to_cost("XAGUSDT", "SELL", price_precision=2)
+    assert res["ok"] is True
+    assert res["skipped"] is True
+
+
+def test_move_sl_to_cost_rejects_no_position_and_past_market(monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("SHARK_API_KEY", "k")
+    monkeypatch.setenv("SHARK_API_SECRET", "s")
+
+    monkeypatch.setattr(shark_client, "_signed_request", lambda *a, **kw: [])
+    res_no_pos = shark_client.move_sl_to_cost("SOLUSDT", "BUY")
+    assert res_no_pos["ok"] is False
+    assert res_no_pos["reason"] == "no_open_position"
+
+    def fake_past(method, endpoint, payload=None, timeout_s=10.0):
+        if endpoint == "/v1/positions/OPEN":
+            return [{"contractPair": "SOLUSDT", "positionType": "LONG", "entryPrice": 100.0}]
+        if endpoint == "/v1/order/open-orders":
+            return [
+                {
+                    "symbol": "SOLUSDT",
+                    "subType": "STOP_LOSS",
+                    "clientOrderId": "sl-cid-3",
+                    "stopPrice": 98.0,
+                    "curMarketPrice": 99.5,
+                }
+            ]
+        raise AssertionError("Should not edit when market already below entry")
+
+    monkeypatch.setattr(shark_client, "_signed_request", fake_past)
+    res_past = shark_client.move_sl_to_cost("SOLUSDT", "BUY")
+    assert res_past["ok"] is False
+    assert "market_below_entry" in res_past["reason"]

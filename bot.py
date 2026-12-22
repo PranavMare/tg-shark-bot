@@ -17,6 +17,7 @@ from extractor import TradeSignal, analyze_post
 from shark_client import (
     get_allowed_symbols,
     is_dry_run,
+    move_sl_to_cost,
     send_cancel_order,
     send_webhook_order,
 )
@@ -61,6 +62,12 @@ def redact(text: str) -> str:
     hook_uuid = os.getenv("SHARK_WEBHOOK_UUID", "").strip()
     if hook_uuid:
         out = out.replace(hook_uuid, "<REDACTED_WEBHOOK_UUID>")
+    api_key = os.getenv("SHARK_API_KEY", "").strip()
+    if api_key:
+        out = out.replace(api_key, "<REDACTED_SHARK_API_KEY>")
+    api_sec = os.getenv("SHARK_API_SECRET", "").strip()
+    if api_sec:
+        out = out.replace(api_sec, "<REDACTED_SHARK_API_SECRET>")
     return out
 
 
@@ -858,6 +865,58 @@ async def run_live() -> None:
                             )
                             if tags:
                                 state.apply_trade_outcome(root_msg_id, tags)
+                        sl_action_line = ""
+                        if root_msg_id is not None and "SL_TO_COST" in tags:
+                            parent_row = state.get_signal(root_msg_id)
+                            if (
+                                parent_row is not None
+                                and parent_row["status"] == "EXECUTED"
+                                and parent_row["symbol"]
+                                and parent_row["side"] in ("BUY", "SELL")
+                            ):
+                                sym = str(parent_row["symbol"])
+                                fallback_entry = None
+                                if parent_row["payload_json"]:
+                                    try:
+                                        fallback_entry = json.loads(parent_row["payload_json"]).get("price")
+                                    except ValueError:
+                                        pass
+                                try:
+                                    contract = MARKET_CLIENT.get_contract(sym)
+                                    p_prec = int(contract["pricePrecision"]) if contract and "pricePrecision" in contract else None
+                                except Exception:
+                                    p_prec = None
+                                try:
+                                    sl_res = await asyncio.to_thread(
+                                        move_sl_to_cost,
+                                        sym,
+                                        str(parent_row["side"]),
+                                        fallback_entry,
+                                        p_prec,
+                                    )
+                                except Exception as exc:
+                                    sl_res = {"ok": False, "mode": "LIVE", "reason": redact(str(exc))}
+                                if sl_res.get("ok") and sl_res.get("skipped"):
+                                    sl_action_line = f"\nShark SL: unchanged ({sl_res.get('reason')})"
+                                elif sl_res.get("ok") and sl_res.get("mode") == "DRY_RUN":
+                                    sl_action_line = "\nShark SL: simulated (DRY_RUN)"
+                                elif sl_res.get("ok"):
+                                    sl_action_line = (
+                                        f"\nShark SL: moved {sl_res.get('old_sl')} -> {sl_res.get('new_sl')}"
+                                    )
+                                else:
+                                    sl_action_line = f"\nShark SL: NOT moved ({sl_res.get('reason')})"
+                                state.record_trade_event(
+                                    root_msg_id=root_msg_id,
+                                    reply_msg_id=msg.id,
+                                    event_type="SL_TO_COST_API",
+                                    tags="OK" if sl_res.get("ok") else "FAILED",
+                                    detail=sl_action_line.strip()[:300],
+                                )
+                                print(
+                                    f"[sl_to_cost] msg={msg.id} root=#{root_msg_id} {sym} -> {sl_action_line.strip()}",
+                                    flush=True,
+                                )
                         if root_msg_id is not None and any(t in ("TARGET_DONE", "SL_HIT") for t in tags):
                             if state.cancel_pending_limit(
                                 root_msg_id,
@@ -872,7 +931,9 @@ async def run_live() -> None:
                             f"[update:{source}] msg={msg.id} [{tag_str}] {reply_ctx} text={txt_prev!r}",
                             flush=True,
                         )
-                        await send_text(f"[UPDATE: {tag_str}] Msg #{msg.id} | {reply_ctx}\n{caption[:300]}")
+                        await send_text(
+                            f"[UPDATE: {tag_str}] Msg #{msg.id} | {reply_ctx}\n{caption[:300]}{sl_action_line}"
+                        )
                     else:
                         print(
                             f"[ignore:{source}] msg={msg.id} has no photo (age={age_s:.0f}s) text={txt_prev!r}",

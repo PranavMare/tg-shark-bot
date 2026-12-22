@@ -1,11 +1,18 @@
+import hashlib
+import hmac
 import json
 import os
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from decimal import Decimal, ROUND_HALF_UP
 
 from dotenv import load_dotenv
 
 load_dotenv()
+
+SHARK_API_BASE = "https://api.sharkexchange.in"
 
 
 def is_dry_run() -> bool:
@@ -116,3 +123,188 @@ def send_webhook_order(dry_payload: dict, timeout_s: float = 10.0) -> dict:
 def send_cancel_order(symbol: str, timeout_s: float = 10.0) -> dict:
     sym = symbol.strip().upper().replace("-", "")
     return _post_webhook(sym, lambda: build_cancel_payload(sym), timeout_s=timeout_s)
+
+
+def _get_api_creds() -> tuple[str, str]:
+    key = os.getenv("SHARK_API_KEY", "").strip()
+    secret = os.getenv("SHARK_API_SECRET", "").strip()
+    return key, secret
+
+
+def _sign_hmac(secret: str, data: str) -> str:
+    return hmac.new(
+        secret.encode("utf-8"),
+        data.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _signed_request(
+    method: str,
+    endpoint: str,
+    payload: dict | None = None,
+    timeout_s: float = 10.0,
+):
+    key, secret = _get_api_creds()
+    if not key or not secret:
+        raise ValueError("SHARK_API_KEY or SHARK_API_SECRET is missing in .env")
+
+    data = dict(payload or {})
+    data["timestamp"] = int(time.time() * 1000)
+
+    m = method.upper()
+    headers = {"api-key": key, "User-Agent": "Mozilla/5.0"}
+    if m == "GET":
+        qs = urllib.parse.urlencode(data)
+        headers["signature"] = _sign_hmac(secret, qs)
+        url = f"{SHARK_API_BASE}{endpoint}?{qs}"
+        body = None
+    else:
+        body_str = json.dumps(data, separators=(",", ":"))
+        headers["signature"] = _sign_hmac(secret, body_str)
+        headers["Content-Type"] = "application/json"
+        url = f"{SHARK_API_BASE}{endpoint}"
+        body = body_str.encode("utf-8")
+
+    req = urllib.request.Request(url=url, data=body, headers=headers, method=m)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        err_text = exc.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"Shark REST HTTP {exc.code} on {endpoint}: {err_text}") from None
+    except Exception as exc:
+        raise RuntimeError(f"Shark REST error on {endpoint}: {type(exc).__name__}: {exc}") from None
+
+
+def get_open_positions(timeout_s: float = 10.0) -> list[dict]:
+    res = _signed_request("GET", "/v1/positions/OPEN", timeout_s=timeout_s)
+    return res if isinstance(res, list) else []
+
+
+def get_open_orders(timeout_s: float = 10.0) -> list[dict]:
+    res = _signed_request("GET", "/v1/order/open-orders", timeout_s=timeout_s)
+    return res if isinstance(res, list) else []
+
+
+def edit_order_stop_price(
+    client_order_id: str,
+    stop_price: float,
+    timeout_s: float = 10.0,
+) -> dict:
+    res = _signed_request(
+        "PATCH",
+        "/v1/order/edit-order",
+        {"clientOrderId": client_order_id, "stopPrice": stop_price},
+        timeout_s=timeout_s,
+    )
+    return res if isinstance(res, dict) else {"raw": res}
+
+
+def move_sl_to_cost(
+    symbol: str,
+    side: str,
+    fallback_entry: float | None = None,
+    price_precision: int | None = None,
+    timeout_s: float = 10.0,
+) -> dict:
+    sym = symbol.strip().upper().replace("-", "")
+    allowed = get_allowed_symbols()
+    if allowed and sym not in allowed:
+        return {"ok": False, "mode": "BLOCKED", "reason": f"symbol_not_in_allowlist({sym})"}
+
+    if is_dry_run():
+        return {"ok": True, "mode": "DRY_RUN", "reason": "simulated (DRY_RUN=true)"}
+
+    key, secret = _get_api_creds()
+    if not key or not secret:
+        return {"ok": False, "mode": "LIVE", "reason": "missing_shark_api_credentials"}
+
+    expected_pos_type = "LONG" if side.upper() == "BUY" else "SHORT"
+    positions = get_open_positions(timeout_s=timeout_s)
+    pos = next(
+        (
+            p
+            for p in positions
+            if str(p.get("contractPair", "")).upper().replace("-", "") == sym
+            and str(p.get("positionType", "")).upper() == expected_pos_type
+        ),
+        None,
+    )
+    if pos is None:
+        return {"ok": False, "mode": "LIVE", "reason": "no_open_position"}
+
+    raw_entry = pos.get("entryPrice") or fallback_entry
+    if raw_entry is None:
+        return {"ok": False, "mode": "LIVE", "reason": "missing_entry_price"}
+
+    target_sl = float(raw_entry)
+    if price_precision is not None:
+        p_step = Decimal("10") ** (-int(price_precision))
+        target_sl = float(Decimal(str(target_sl)).quantize(p_step, rounding=ROUND_HALF_UP))
+
+    orders = get_open_orders(timeout_s=timeout_s)
+    sl_order = next(
+        (
+            o
+            for o in orders
+            if str(o.get("symbol", "")).upper().replace("-", "") == sym
+            and str(o.get("subType", "")).upper() == "STOP_LOSS"
+            and o.get("clientOrderId")
+        ),
+        None,
+    )
+    if sl_order is None:
+        return {"ok": False, "mode": "LIVE", "reason": "no_open_sl_order"}
+
+    current_sl = sl_order.get("stopPrice")
+    if current_sl is not None:
+        cur_sl_f = float(current_sl)
+        if expected_pos_type == "LONG" and cur_sl_f >= target_sl:
+            return {
+                "ok": True,
+                "mode": "LIVE",
+                "skipped": True,
+                "new_sl": cur_sl_f,
+                "reason": f"sl_already_at_or_above_cost({cur_sl_f})",
+            }
+        if expected_pos_type == "SHORT" and cur_sl_f <= target_sl:
+            return {
+                "ok": True,
+                "mode": "LIVE",
+                "skipped": True,
+                "new_sl": cur_sl_f,
+                "reason": f"sl_already_at_or_below_cost({cur_sl_f})",
+            }
+
+    mkt = sl_order.get("curMarketPrice")
+    if mkt is not None:
+        mkt_f = float(mkt)
+        if expected_pos_type == "LONG" and mkt_f <= target_sl:
+            return {
+                "ok": False,
+                "mode": "LIVE",
+                "reason": f"market_below_entry(mkt={mkt_f}<=entry={target_sl})",
+            }
+        if expected_pos_type == "SHORT" and mkt_f >= target_sl:
+            return {
+                "ok": False,
+                "mode": "LIVE",
+                "reason": f"market_above_entry(mkt={mkt_f}>=entry={target_sl})",
+            }
+
+    resp = edit_order_stop_price(
+        str(sl_order["clientOrderId"]),
+        target_sl,
+        timeout_s=timeout_s,
+    )
+    return {
+        "ok": True,
+        "mode": "LIVE",
+        "skipped": False,
+        "old_sl": current_sl,
+        "new_sl": target_sl,
+        "clientOrderId": sl_order["clientOrderId"],
+        "response": resp,
+    }
