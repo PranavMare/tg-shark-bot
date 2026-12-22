@@ -1,15 +1,17 @@
+import os
 import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-DB_PATH = Path("bot_state.db")
+DB_PATH = Path(os.getenv("BOT_STATE_DB_PATH", "bot_state.db").strip() or "bot_state.db")
 
 
 class BotState:
     def __init__(self, db_path: Path = DB_PATH):
-        self.db_path = db_path
-        self.conn = sqlite3.connect(str(db_path))
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA synchronous=NORMAL;")

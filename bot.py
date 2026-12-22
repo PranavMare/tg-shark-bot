@@ -12,6 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
 from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 
 from extractor import TradeSignal, analyze_post
 from shark_client import (
@@ -68,6 +69,9 @@ def redact(text: str) -> str:
     api_sec = os.getenv("SHARK_API_SECRET", "").strip()
     if api_sec:
         out = out.replace(api_sec, "<REDACTED_SHARK_API_SECRET>")
+    tg_sess = os.getenv("TG_SESSION_STRING", "").strip()
+    if tg_sess:
+        out = out.replace(tg_sess, "<REDACTED_TG_SESSION>")
     return out
 
 
@@ -808,13 +812,17 @@ async def run_live() -> None:
     channel_id = int(os.environ["TG_CHANNEL_ID"].strip())
 
     LIVE_IMG_DIR.mkdir(parents=True, exist_ok=True)
-    state = BotState(Path("bot_state.db"))
+    db_path = Path(os.getenv("BOT_STATE_DB_PATH", "bot_state.db").strip() or "bot_state.db")
+    state = BotState(db_path)
     gemini_client = genai.Client()
     process_lock = asyncio.Lock()
     stop_event = asyncio.Event()
     poll_task = asyncio.create_task(poll_bot_updates(state, stop_event))
 
-    async with TelegramClient("tg_reader", api_id, api_hash) as tg_client:
+    session_str = os.getenv("TG_SESSION_STRING", "").strip()
+    tg_session = StringSession(session_str) if session_str else "tg_reader"
+
+    async with TelegramClient(tg_session, api_id, api_hash) as tg_client:
         try:
             await tg_client.get_dialogs(limit=100)
         except Exception as exc:
