@@ -12,9 +12,10 @@ Automated AI trading agent that listens to the **Premium Crypto Club 🚀** Tele
   ```bash
   python -u bot.py
   ```
-- **Syntax Check:**
+- **Syntax Check & Unit Tests:**
   ```bash
   python -m py_compile shark_market.py shark_client.py bot.py extractor.py validator.py state.py
+  pytest -v
   ```
 - **Check Bot Status (Telegram):** Send `/status` to the configured Telegram bot to verify `DRY_RUN`, `ALLOWED_SYMBOLS`, risk/notional caps, daily limit, and cooldown.
 - **Session & State Locks:** **NEVER** run two instances of `bot.py` or a separate Telethon script against `tg_reader.session` simultaneously—it causes SQLite `database is locked` errors.
@@ -25,12 +26,13 @@ Automated AI trading agent that listens to the **Premium Crypto Club 🚀** Tele
 
 | File | Role |
 | :--- | :--- |
-| `bot.py` | Main daemon. Runs Telethon listener (`push` + `edit` + 4s `poll` backup), caption pre-filter, Gemini extraction orchestration, Telegram bot polling (`/status`, alerts), and Shark order dispatch. |
+| `bot.py` | Main daemon. Runs Telethon listener (`push` + `edit` + 4s `poll` backup), reply-context `[UPDATE]` alerts, 30m stale `LIMIT` auto-cancel loop, caption pre-filter, Gemini extraction orchestration, Telegram bot polling (`/status`, alerts), and Shark order dispatch. |
 | `extractor.py` | Google GenAI SDK (`gemini-3.5-flash-lite`) structured Pydantic vision extractor. Uses Stage-1 `minimal` reasoning with automatic Stage-2 `medium` fallback on failed validation. Handles Y-axis countdown badges (`MM:SS`), two-line live boxes, and solid trade badges vs. EMA/High/Low lines. |
-| `validator.py` | Deterministic guardrails: caption pre-filter (`prefilter_caption`), geometry validation, R:R bounds, and live-price drift checks. |
+| `validator.py` | Deterministic guardrails: caption pre-filter (`prefilter_caption`), reply-update classifier (`classify_reply_update`), geometry validation, R:R bounds, and live-price drift checks. |
 | `shark_market.py` | Loads all 223 Shark Exchange contracts from `/v1/exchange/exchangeInfo`, fetches live prices via public `ticker24Hr`, computes precision/step rounding and sizing, enforces `quoteAsset == "USDT"`, and exposes `meta_maker_fee` / `meta_taker_fee`. |
-| `shark_client.py` | Webhook HTTP transport client (`POST` to `SHARK_WEBHOOK_URL` with `User-Agent: Mozilla/5.0`, `4000`-char response read). Rejects non-HTTPS URLs. |
-| `state.py` | SQLite persistence (`bot_state.db` for live, `replay_state.db` for replays). Tracks processed `message_id`s, order statuses, and per-symbol cooldown timestamps. |
+| `shark_client.py` | Webhook HTTP transport client (`NEW_ORDER` and `CANCEL_ORDER` `POST` to `SHARK_WEBHOOK_URL` with `User-Agent: Mozilla/5.0`, `4000`-char response read). Rejects non-HTTPS URLs. |
+| `state.py` | SQLite persistence (`bot_state.db` for live, `replay_state.db` for replays). Tracks processed `message_id`s, order statuses, per-symbol cooldown timestamps, and `limit_cancels` deadlines. |
+| `tests/` | Offline `pytest` suite (`test_validator.py`, `test_shark_market.py`, `test_shark_client.py`, `test_bot_replies.py`) with zero API calls. |
 | `.env` | Runtime config & secrets (never commit or print secret values). |
 | `tg_reader.session` | Authenticated Telethon session file. |
 | `dataset/` | Historical downloaded posts (`dataset/manifest.json`) and live downloaded chart images (`dataset/live/msg_<id>.jpg`). |
@@ -56,6 +58,7 @@ Automated AI trading agent that listens to the **Premium Crypto Club 🚀** Tele
 | `NOTIFY_SKIPPED` | `true` | Sends 1-line Telegram pings for `[SKIPPED]` / `[IGNORED: NO PHOTO]`. |
 | `CHANNEL_POLL_SECONDS` | `4` | Backup `get_messages` poll interval alongside `NewMessage` / `MessageEdited`. |
 | `MAX_SIGNAL_AGE_SECONDS` | `300` | Ignores stale posts older than 5 minutes (prevents delayed fires after PC sleep). |
+| `STALE_LIMIT_CANCEL_SECONDS` | `1800` | Auto-cancels `LIMIT` orders after 30 minutes via `CANCEL_ORDER` webhook (`0` to disable). |
 
 ### Required Secret Keys (do NOT modify names or expose values)
 `TG_API_ID`, `TG_API_HASH`, `TG_CHANNEL_ID`, `TELEGRAM_BOT_TOKEN` (fallback for `TG_BOT_TOKEN`), `ADMIN_CHAT_ID`, `GEMINI_API_KEY`, `SHARK_WEBHOOK_URL` (must be `https://`), `SHARK_WEBHOOK_UUID`.
@@ -109,6 +112,6 @@ Automated AI trading agent that listens to the **Premium Crypto Club 🚀** Tele
 ## 6. Roadmap / Optional Next Upgrades
 
 - [ ] **Auto Leverage & Margin Mode Setter:** Add HMAC-SHA256 authenticated call to Shark's `POST /v1/exchange/update/preference` before webhook dispatch so unseen symbols automatically switch to `ISOLATED` + `15x–20x`.
-- [ ] **Stale `LIMIT` Order Auto-Cancel:** Cancel unfilled resting limit entries after 15–30 minutes via Shark's `DELETE /v1/order/delete-order` or `CANCEL_ORDER` webhook template.
+- [x] **Stale `LIMIT` Order Auto-Cancel:** Implemented via `CANCEL_ORDER` webhook (`STALE_LIMIT_CANCEL_SECONDS=1800`, 30m default) + `limit_cancels` table in `state.py`.
 - [ ] **Fee Verification:** Confirm real charged fees from Shark's **Order History** vs. `FeeMeta` metadata (`0.016/0.040 + 18% GST` vs. `0.02/0.06` vs. `0.05/0.1`).
 - [ ] **VPS Deployment:** Move `bot.py` off the local Windows PC so sleep/restarts never interrupt 24/7 listening.

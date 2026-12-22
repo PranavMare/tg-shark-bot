@@ -6,13 +6,14 @@ Automated Telegram-to-Shark-Exchange trading agent. It listens to a Telegram sig
 
 | File | Purpose |
 | :--- | :--- |
-| `bot.py` | Main async daemon: Telethon listener (`NewMessage` + `MessageEdited` + polling backup), reply-context `[UPDATE]` alerts, Telegram Bot API `/status` & approval callbacks, and Shark order dispatch. |
+| `bot.py` | Main async daemon: Telethon listener (`NewMessage` + `MessageEdited` + polling backup), reply-context `[UPDATE]` alerts, 30m stale `LIMIT` auto-cancel loop, Telegram Bot API `/status`, and Shark order dispatch. |
 | `extractor.py` | Structured Pydantic vision extractor (`gemini-3.5-flash-lite`) using Stage-1 `minimal` thinking with automatic Stage-2 `medium` retry on validation failure. |
-| `validator.py` | Deterministic caption pre-filter (`prefilter_caption`), Y-axis badge/color verification, trade geometry, SL% / R:R bounds, and chart drift checks. |
+| `validator.py` | Deterministic caption pre-filter (`prefilter_caption`), reply-update classifier (`classify_reply_update`), Y-axis badge/color verification, trade geometry, SL% / R:R bounds, and chart drift checks. |
 | `shark_market.py` | Fetches Shark Exchange `/v1/exchange/exchangeInfo` and `/v1/market/ticker24Hr`, snaps prices/quantities with `Decimal`, enforces `quoteAsset == "USDT"`, and checks live-price drift. |
-| `shark_client.py` | HTTPS webhook client (`POST` to `SHARK_WEBHOOK_URL`) with `DRY_RUN` and `ALLOWED_SYMBOLS` enforcement. |
-| `state.py` | SQLite persistence (`bot_state.db` / `replay_state.db`) for message idempotency, order status tracking, and per-symbol cooldowns. |
+| `shark_client.py` | HTTPS webhook client (`NEW_ORDER` and `CANCEL_ORDER` `POST` to `SHARK_WEBHOOK_URL`) with `DRY_RUN` and `ALLOWED_SYMBOLS` enforcement. |
+| `state.py` | SQLite persistence (`bot_state.db` / `replay_state.db`) for message idempotency, order status tracking, per-symbol cooldowns, and `limit_cancels` scheduling. |
 | `fetch_history.py` | Utility to list joined Telegram channels and download historical chart posts to `dataset/` for offline evaluation and `--replay`. |
+| `tests/` | Offline `pytest` suite covering `validator.py`, `shark_market.py`, `shark_client.py`, `state.py`, and reply-context resolution (zero API calls). |
 
 ## Setup
 
@@ -59,6 +60,7 @@ Automated Telegram-to-Shark-Exchange trading agent. It listens to a Telegram sig
    NOTIFY_SKIPPED=true
    CHANNEL_POLL_SECONDS=4
    MAX_SIGNAL_AGE_SECONDS=300
+   STALE_LIMIT_CANCEL_SECONDS=1800
    ```
 
 ## Usage
@@ -78,6 +80,10 @@ Automated Telegram-to-Shark-Exchange trading agent. It listens to a Telegram sig
 - **Syntax check:**
   ```bash
   python -m py_compile shark_market.py shark_client.py bot.py extractor.py validator.py state.py
+  ```
+- **Run offline unit tests:**
+  ```bash
+  pytest -v
   ```
 
 ## Safety Notes
