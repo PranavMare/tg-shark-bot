@@ -28,8 +28,18 @@ def build_live_payload(dry_payload: dict) -> dict:
     return payload
 
 
-def send_webhook_order(dry_payload: dict, timeout_s: float = 10.0) -> dict:
-    symbol = str(dry_payload.get("symbol", "")).upper()
+def build_cancel_payload(symbol: str) -> dict:
+    uuid = os.getenv("SHARK_WEBHOOK_UUID", "").strip()
+    if not uuid:
+        raise ValueError("SHARK_WEBHOOK_UUID is missing in .env")
+    return {
+        "uuid": uuid,
+        "action": "CANCEL_ORDER",
+        "symbol": symbol.strip().upper().replace("-", ""),
+    }
+
+
+def _post_webhook(symbol: str, payload_fn, timeout_s: float = 10.0) -> dict:
     allowed = get_allowed_symbols()
     if allowed and symbol not in allowed:
         return {
@@ -59,7 +69,7 @@ def send_webhook_order(dry_payload: dict, timeout_s: float = 10.0) -> dict:
             "error": "SHARK_WEBHOOK_URL missing or not https://",
         }
 
-    payload = build_live_payload(dry_payload)
+    payload = payload_fn()
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(
         url=url,
@@ -96,3 +106,13 @@ def send_webhook_order(dry_payload: dict, timeout_s: float = 10.0) -> dict:
             "response_text": "",
             "error": f"{type(exc).__name__}: {msg}",
         }
+
+
+def send_webhook_order(dry_payload: dict, timeout_s: float = 10.0) -> dict:
+    symbol = str(dry_payload.get("symbol", "")).upper().replace("-", "")
+    return _post_webhook(symbol, lambda: build_live_payload(dry_payload), timeout_s=timeout_s)
+
+
+def send_cancel_order(symbol: str, timeout_s: float = 10.0) -> dict:
+    sym = symbol.strip().upper().replace("-", "")
+    return _post_webhook(sym, lambda: build_cancel_payload(sym), timeout_s=timeout_s)

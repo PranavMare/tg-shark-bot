@@ -28,6 +28,15 @@ class BotState:
             );
             CREATE INDEX IF NOT EXISTS idx_signals_sym_ts
                 ON signals(symbol, created_ts);
+            CREATE TABLE IF NOT EXISTS limit_cancels (
+                message_id INTEGER PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                cancel_after_ts REAL NOT NULL,
+                status TEXT NOT NULL,
+                note TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_limit_cancels_due
+                ON limit_cancels(status, cancel_after_ts);
             """
         )
         self.conn.commit()
@@ -102,6 +111,41 @@ class BotState:
             (midnight_utc,),
         ).fetchone()
         return int(row["cnt"])
+
+    def schedule_limit_cancel(
+        self, message_id: int, symbol: str, cancel_after_ts: float
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO limit_cancels
+                (message_id, symbol, cancel_after_ts, status, note)
+            VALUES (?, ?, ?, 'PENDING', '')
+            """,
+            (message_id, symbol, cancel_after_ts),
+        )
+        self.conn.commit()
+
+    def due_limit_cancels(self, now_ts: float | None = None) -> list[sqlite3.Row]:
+        ts = time.time() if now_ts is None else now_ts
+        return self.conn.execute(
+            """
+            SELECT * FROM limit_cancels
+            WHERE status = 'PENDING' AND cancel_after_ts <= ?
+            ORDER BY cancel_after_ts ASC
+            """,
+            (ts,),
+        ).fetchall()
+
+    def mark_limit_cancel(self, message_id: int, status: str, note: str = "") -> None:
+        self.conn.execute(
+            """
+            UPDATE limit_cancels
+            SET status = ?, note = ?
+            WHERE message_id = ?
+            """,
+            (status, note, message_id),
+        )
+        self.conn.commit()
 
     def close(self):
         self.conn.close()

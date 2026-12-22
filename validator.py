@@ -26,8 +26,42 @@ OUTCOME_RE = re.compile(
     r"TARGET\W*DONE|TARGET\W*HIT|SL\W*HIT|PARTIAL\s+PROFIT|PERFORMANCE\s+REPORT",
     re.IGNORECASE,
 )
+REPLY_SL_TO_COST_RE = re.compile(
+    r"(?:MOVE[D]?|SHIFT(?:ED)?|TRAIL(?:ED)?|PUT)?\s*\bSL\b[^.\n]{0,20}\b(?:COST|ENTRY|BE|BREAKEVEN|BREAK\s*EVEN)\b"
+    r"|\bCOST\s+TO\s+COST\b",
+    re.IGNORECASE,
+)
+REPLY_PARTIAL_RE = re.compile(
+    r"\b(?:PARTIAL\s+PROFIT|BOOK(?:ED)?\s+(?:PARTIAL|HALF|\d+\s*%)|PARTIAL\s+BOOK(?:ED)?|HALF\s+BOOK(?:ED)?)",
+    re.IGNORECASE,
+)
+REPLY_SL_HIT_RE = re.compile(
+    r"\b(?:SL\s*HIT|STOP\s*LOSS\s*HIT|STOPPED\s*OUT|SL\s*TRIGGERED)\b",
+    re.IGNORECASE,
+)
+REPLY_TARGET_DONE_RE = re.compile(
+    r"\b(?:TARGET\s*(?:DONE|HIT|ACHIEVED|COMPLETED)|TP\s*\d*\s*(?:DONE|HIT)|ALL\s+TARGETS?\s*(?:DONE|HIT))\b",
+    re.IGNORECASE,
+)
 LONG_RE = re.compile(r"\bLONG\b", re.IGNORECASE)
 SHORT_RE = re.compile(r"\bSHORT\b", re.IGNORECASE)
+
+
+def classify_reply_update(text: str) -> list[str]:
+    """Classify trade-management reply captions into canonical action tags."""
+    msg = (text or "").strip()
+    if not msg:
+        return []
+    tags: list[str] = []
+    if REPLY_SL_TO_COST_RE.search(msg):
+        tags.append("SL_TO_COST")
+    if REPLY_PARTIAL_RE.search(msg):
+        tags.append("PARTIAL_PROFIT")
+    if REPLY_TARGET_DONE_RE.search(msg):
+        tags.append("TARGET_DONE")
+    if REPLY_SL_HIT_RE.search(msg):
+        tags.append("SL_HIT")
+    return tags
 
 
 def prefilter_caption(caption: str, reply_to_msg_id: int | None = None) -> tuple[bool, str]:

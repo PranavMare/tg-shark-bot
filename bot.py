@@ -14,7 +14,12 @@ from google import genai
 from telethon import TelegramClient, events
 
 from extractor import TradeSignal, analyze_post
-from shark_client import get_allowed_symbols, is_dry_run, send_webhook_order
+from shark_client import (
+    get_allowed_symbols,
+    is_dry_run,
+    send_cancel_order,
+    send_webhook_order,
+)
 from shark_market import SharkMarketClient
 from state import BotState
 from validator import (
@@ -22,6 +27,7 @@ from validator import (
     MAX_NOTIONAL_USDT,
     ORDER_TYPE,
     RISK_PER_TRADE_USDT,
+    classify_reply_update,
     prefilter_caption,
     validate_signal,
 )
@@ -41,6 +47,7 @@ CHANNEL_POLL_SECONDS = float(os.getenv("CHANNEL_POLL_SECONDS", "4"))
 MAX_SIGNAL_AGE_SECONDS = float(os.getenv("MAX_SIGNAL_AGE_SECONDS", "300"))
 MAX_LIVE_DRIFT_PCT = float(os.getenv("MAX_LIVE_DRIFT_PCT", "0.50"))
 MAX_LIVE_DRIFT_R = float(os.getenv("MAX_LIVE_DRIFT_R", "0.45"))
+STALE_LIMIT_CANCEL_SECONDS = int(os.getenv("STALE_LIMIT_CANCEL_SECONDS", "1800"))
 MARKET_CLIENT = SharkMarketClient()
 
 
@@ -487,6 +494,8 @@ async def process_signal_post(
     resp_preview = redact(res["response_text"][:200]).strip()
     note = redact(f"{res['mode']} code={res['status_code']} err={res['error']} {res['response_text']}")
     state.record(msg_id, status, symbol=symbol, side=payload["side"], payload_json=payload_json, execution_note=note[:300])
+    if ORDER_TYPE == "LIMIT" and STALE_LIMIT_CANCEL_SECONDS > 0 and status in ("EXECUTED", "DRY_RUN_SENT"):
+        state.schedule_limit_cancel(msg_id, symbol, time.time() + STALE_LIMIT_CANCEL_SECONDS)
     detail_line = f"\nShark response: {resp_preview}" if resp_preview else ""
     if res["ok"] and res["mode"] == "LIVE":
         try:
@@ -783,11 +792,13 @@ async def run_live() -> None:
                     txt_prev = caption.replace("\n", " ")[:80]
                     reply_ctx = await resolve_reply_context(state, msg)
                     if reply_ctx:
+                        tags = classify_reply_update(caption)
+                        tag_str = "+".join(tags) if tags else "UPDATE"
                         print(
-                            f"[update:{source}] msg={msg.id} {reply_ctx} text={txt_prev!r}",
+                            f"[update:{source}] msg={msg.id} [{tag_str}] {reply_ctx} text={txt_prev!r}",
                             flush=True,
                         )
-                        await send_text(f"[UPDATE] Msg #{msg.id} | {reply_ctx}\n{caption[:300]}")
+                        await send_text(f"[UPDATE: {tag_str}] Msg #{msg.id} | {reply_ctx}\n{caption[:300]}")
                     else:
                         print(
                             f"[ignore:{source}] msg={msg.id} has no photo (age={age_s:.0f}s) text={txt_prev!r}",
@@ -868,6 +879,34 @@ async def run_live() -> None:
                     print(f"[channel_poll_err] {err}", flush=True)
                     await asyncio.sleep(2.0)
 
+        async def stale_limit_cancel_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    await asyncio.sleep(30.0)
+                    due_rows = state.due_limit_cancels()
+                    for row in due_rows:
+                        mid = int(row["message_id"])
+                        sym = str(row["symbol"])
+                        res = await asyncio.to_thread(send_cancel_order, sym)
+                        if res["ok"]:
+                            c_status = "DRY_RUN_CANCELLED" if res["mode"] == "DRY_RUN" else "CANCELLED"
+                        else:
+                            c_status = "CANCEL_FAILED"
+                        c_note = redact(
+                            f"{res['mode']} code={res['status_code']} err={res['error']} {res['response_text']}"
+                        )
+                        state.mark_limit_cancel(mid, c_status, c_note[:300])
+                        print(f"[auto_cancel] msg={mid} {sym} -> {c_status} ({c_note[:120]})", flush=True)
+                        await send_text(
+                            f"[AUTO-CANCEL {STALE_LIMIT_CANCEL_SECONDS // 60}m] Msg #{mid} | {sym} -> {c_status}"
+                        )
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    err = redact(f"{type(exc).__name__}: {exc}")
+                    print(f"[auto_cancel_err] {err}", flush=True)
+                    await asyncio.sleep(5.0)
+
         banner = (
             f"Bot started | DRY_RUN={is_dry_run()} | APPROVAL_MODE={APPROVAL_MODE}\n"
             f"Listening on: {getattr(entity, 'title', channel_id)}\n"
@@ -879,11 +918,18 @@ async def run_live() -> None:
         await send_text(banner)
 
         channel_poll_task = asyncio.create_task(channel_poll_loop())
+        cancel_poll_task = (
+            asyncio.create_task(stale_limit_cancel_loop())
+            if STALE_LIMIT_CANCEL_SECONDS > 0
+            else None
+        )
         try:
             await tg_client.run_until_disconnected()
         finally:
             stop_event.set()
             channel_poll_task.cancel()
+            if cancel_poll_task is not None:
+                cancel_poll_task.cancel()
             poll_task.cancel()
             state.close()
 
