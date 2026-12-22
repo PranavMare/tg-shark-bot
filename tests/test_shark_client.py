@@ -39,4 +39,9 @@ def test_state_limit_cancels_lifecycle(tmp_path):
 
     state.mark_limit_cancel(101, "CANCELLED", "ok")
     assert state.due_limit_cancels(now_ts=now) == []
+
+    # Trade closed early (e.g. TARGET_DONE) clears PENDING cancel
+    assert state.cancel_pending_limit(102, "SKIPPED_TRADE_CLOSED", "TARGET_DONE") is True
+    assert state.cancel_pending_limit(102, "SKIPPED_TRADE_CLOSED", "TARGET_DONE") is False
+    assert state.due_limit_cancels(now_ts=now + 3600) == []
     state.close()

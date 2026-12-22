@@ -252,13 +252,14 @@ def _extract_symbol_from_text(text: str) -> str | None:
     return f"{m.group(1)}USDT" if m else None
 
 
-async def resolve_reply_context(state: BotState, msg, max_hops: int = 4) -> str | None:
+async def _resolve_reply(state: BotState, msg, max_hops: int = 4) -> tuple[str | None, int | None]:
     if not getattr(msg, "reply_to_msg_id", None):
-        return None
+        return None, None
 
     cur_msg = msg
     parent_id = msg.reply_to_msg_id
     fallback_info: str | None = None
+    fallback_id: int | None = parent_id
 
     for _ in range(max_hops):
         if not parent_id:
@@ -279,9 +280,10 @@ async def resolve_reply_context(state: BotState, msg, max_hops: int = 4) -> str 
                     except ValueError:
                         pass
                 head = f"{symbol} {side}".strip()
-                return f"{head} (reply to #{parent_id} | {status}{entry_str})"
+                return f"{head} (reply to #{parent_id} | {status}{entry_str})", parent_id
             if row["reasons"] != "is_reply":
                 fallback_info = f"(reply to #{parent_id} | {status})"
+                fallback_id = parent_id
                 break
 
         try:
@@ -294,20 +296,27 @@ async def resolve_reply_context(state: BotState, msg, max_hops: int = 4) -> str 
         parent_text = (parent.text or "").strip()
         sym = _extract_symbol_from_text(parent_text)
         if sym and not getattr(parent, "reply_to_msg_id", None):
-            return f"{sym} (reply to #{parent.id} | pre-bot)"
+            return f"{sym} (reply to #{parent.id} | pre-bot)", parent.id
         if sym and fallback_info is None:
             fallback_info = f"{sym} (reply to #{parent.id} | pre-bot)"
+            fallback_id = parent.id
 
         if not getattr(parent, "reply_to_msg_id", None):
             if fallback_info is None:
                 prev = parent_text.replace("\n", " ")[:50]
                 fallback_info = f"(reply to #{parent.id} | {prev!r})"
+                fallback_id = parent.id
             break
 
         cur_msg = parent
         parent_id = parent.reply_to_msg_id
 
-    return fallback_info or f"(reply to #{msg.reply_to_msg_id})"
+    return fallback_info or f"(reply to #{msg.reply_to_msg_id})", fallback_id
+
+
+async def resolve_reply_context(state: BotState, msg, max_hops: int = 4) -> str | None:
+    ctx, _ = await _resolve_reply(state, msg, max_hops=max_hops)
+    return ctx
 
 
 async def process_signal_post(
@@ -790,10 +799,20 @@ async def run_live() -> None:
                 if msg.id not in notified_text_ids and age_s <= MAX_SIGNAL_AGE_SECONDS:
                     notified_text_ids.add(msg.id)
                     txt_prev = caption.replace("\n", " ")[:80]
-                    reply_ctx = await resolve_reply_context(state, msg)
+                    reply_ctx, root_msg_id = await _resolve_reply(state, msg)
                     if reply_ctx:
                         tags = classify_reply_update(caption)
                         tag_str = "+".join(tags) if tags else "UPDATE"
+                        if root_msg_id is not None and any(t in ("TARGET_DONE", "SL_HIT") for t in tags):
+                            if state.cancel_pending_limit(
+                                root_msg_id,
+                                "SKIPPED_TRADE_CLOSED",
+                                f"reply #{msg.id}: {tag_str}",
+                            ):
+                                print(
+                                    f"[auto_cancel_skip] cleared pending 30m cancel for #{root_msg_id} ({tag_str})",
+                                    flush=True,
+                                )
                         print(
                             f"[update:{source}] msg={msg.id} [{tag_str}] {reply_ctx} text={txt_prev!r}",
                             flush=True,
@@ -826,6 +845,19 @@ async def run_live() -> None:
 
             handled_photo_ids.add(msg.id)
             waiting_caption_since.pop(msg.id, None)
+            if msg.reply_to_msg_id and caption:
+                tags = classify_reply_update(caption)
+                if any(t in ("TARGET_DONE", "SL_HIT") for t in tags):
+                    _, root_msg_id = await _resolve_reply(state, msg)
+                    if root_msg_id is not None and state.cancel_pending_limit(
+                        root_msg_id,
+                        "SKIPPED_TRADE_CLOSED",
+                        f"photo reply #{msg.id}: {'+'.join(tags)}",
+                    ):
+                        print(
+                            f"[auto_cancel_skip] cleared pending 30m cancel for #{root_msg_id} ({'+'.join(tags)})",
+                            flush=True,
+                        )
             cap_prev = caption.replace("\n", " ")[:80]
             print(
                 f"[recv:{source}] msg={msg.id} age={age_s:.1f}s photo=True caption={cap_prev!r}",

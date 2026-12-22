@@ -147,5 +147,19 @@ class BotState:
         )
         self.conn.commit()
 
+    def cancel_pending_limit(
+        self, message_id: int, status: str = "SKIPPED_TRADE_CLOSED", note: str = ""
+    ) -> bool:
+        cur = self.conn.execute(
+            """
+            UPDATE limit_cancels
+            SET status = ?, note = ?
+            WHERE message_id = ? AND status = 'PENDING'
+            """,
+            (status, note, message_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def close(self):
         self.conn.close()
