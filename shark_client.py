@@ -202,6 +202,131 @@ def edit_order_stop_price(
     return res if isinstance(res, dict) else {"raw": res}
 
 
+def delete_order_by_client_id(
+    client_order_id: str,
+    timeout_s: float = 10.0,
+) -> dict:
+    res = _signed_request(
+        "DELETE",
+        "/v1/order/delete-order",
+        {"clientOrderId": client_order_id},
+        timeout_s=timeout_s,
+    )
+    return res if isinstance(res, dict) else {"raw": res}
+
+
+def cancel_unfilled_limit_order(
+    symbol: str,
+    client_order_id: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict:
+    """Safely cancel ONLY an unfilled LIMIT entry order via REST API.
+
+    Never falls back to the symbol-wide CANCEL_ORDER webhook because that webhook
+    also cancels active TP/SL bracket orders on filled positions.
+    """
+    sym = symbol.strip().upper().replace("-", "")
+    allowed = get_allowed_symbols()
+    if allowed and sym not in allowed:
+        return {
+            "ok": False,
+            "mode": "BLOCKED",
+            "skipped": False,
+            "status_code": None,
+            "response_text": "",
+            "error": f"symbol_not_in_allowlist({sym})",
+        }
+
+    if is_dry_run():
+        return {
+            "ok": True,
+            "mode": "DRY_RUN",
+            "skipped": False,
+            "status_code": None,
+            "response_text": "Simulated cancel (DRY_RUN=true); no HTTP request made.",
+            "error": "",
+        }
+
+    key, secret = _get_api_creds()
+    if not key or not secret:
+        return {
+            "ok": False,
+            "mode": "LIVE",
+            "skipped": False,
+            "status_code": None,
+            "response_text": "",
+            "error": "missing_shark_api_credentials",
+        }
+
+    try:
+        positions = get_open_positions(timeout_s=timeout_s)
+        has_open_pos = any(
+            str(p.get("contractPair", "")).upper().replace("-", "") == sym
+            for p in positions
+        )
+        if has_open_pos:
+            return {
+                "ok": True,
+                "mode": "LIVE",
+                "skipped": True,
+                "skip_status": "SKIPPED_POSITION_OPEN",
+                "status_code": 200,
+                "response_text": "Open position exists; TP/SL left untouched.",
+                "error": "",
+            }
+
+        orders = get_open_orders(timeout_s=timeout_s)
+        candidates = [
+            o
+            for o in orders
+            if str(o.get("symbol", "")).upper().replace("-", "") == sym
+            and str(o.get("type", "")).upper() == "LIMIT"
+            and str(o.get("placeType", "")).upper() != "POSITION"
+            and str(o.get("subType", "")).upper() not in ("STOP_LOSS", "TAKE_PROFIT")
+            and o.get("clientOrderId")
+        ]
+        target = None
+        if client_order_id:
+            target = next(
+                (o for o in candidates if str(o.get("clientOrderId")) == str(client_order_id)),
+                None,
+            )
+        elif candidates:
+            target = candidates[0]
+
+        if target is None:
+            return {
+                "ok": True,
+                "mode": "LIVE",
+                "skipped": True,
+                "skip_status": "SKIPPED_NO_OPEN_LIMIT",
+                "status_code": 200,
+                "response_text": "No unfilled LIMIT entry order found.",
+                "error": "",
+            }
+
+        target_cid = str(target["clientOrderId"])
+        resp = delete_order_by_client_id(target_cid, timeout_s=timeout_s)
+        return {
+            "ok": True,
+            "mode": "LIVE",
+            "skipped": False,
+            "clientOrderId": target_cid,
+            "status_code": 200,
+            "response_text": json.dumps(resp)[:1000],
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "mode": "LIVE",
+            "skipped": False,
+            "status_code": None,
+            "response_text": "",
+            "error": str(exc),
+        }
+
+
 def move_sl_to_cost(
     symbol: str,
     side: str,

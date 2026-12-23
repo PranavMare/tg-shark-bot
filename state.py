@@ -37,7 +37,8 @@ class BotState:
                 symbol TEXT NOT NULL,
                 cancel_after_ts REAL NOT NULL,
                 status TEXT NOT NULL,
-                note TEXT
+                note TEXT,
+                client_order_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_limit_cancels_due
                 ON limit_cancels(status, cancel_after_ts);
@@ -99,6 +100,11 @@ class BotState:
             """
         )
         self.conn.commit()
+        try:
+            self.conn.execute("ALTER TABLE limit_cancels ADD COLUMN client_order_id TEXT")
+            self.conn.commit()
+        except sqlite3.OperationalError:
+            pass
 
     def is_processed(self, message_id: int) -> bool:
         row = self.conn.execute(
@@ -172,15 +178,19 @@ class BotState:
         return int(row["cnt"])
 
     def schedule_limit_cancel(
-        self, message_id: int, symbol: str, cancel_after_ts: float
+        self,
+        message_id: int,
+        symbol: str,
+        cancel_after_ts: float,
+        client_order_id: str | None = None,
     ) -> None:
         self.conn.execute(
             """
             INSERT OR REPLACE INTO limit_cancels
-                (message_id, symbol, cancel_after_ts, status, note)
-            VALUES (?, ?, ?, 'PENDING', '')
+                (message_id, symbol, cancel_after_ts, status, note, client_order_id)
+            VALUES (?, ?, ?, 'PENDING', '', ?)
             """,
-            (message_id, symbol, cancel_after_ts),
+            (message_id, symbol, cancel_after_ts, client_order_id),
         )
         self.conn.commit()
 

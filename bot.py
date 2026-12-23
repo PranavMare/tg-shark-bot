@@ -16,10 +16,10 @@ from telethon.sessions import StringSession
 
 from extractor import TradeSignal, analyze_post
 from shark_client import (
+    cancel_unfilled_limit_order,
     get_allowed_symbols,
     is_dry_run,
     move_sl_to_cost,
-    send_cancel_order,
     send_webhook_order,
 )
 from shark_market import SharkMarketClient
@@ -514,10 +514,9 @@ async def process_signal_post(
     resp_preview = redact(res["response_text"][:200]).strip()
     note = redact(f"{res['mode']} code={res['status_code']} err={res['error']} {res['response_text']}")
     state.record(msg_id, status, symbol=symbol, side=payload["side"], payload_json=payload_json, execution_note=note[:300])
-    if ORDER_TYPE == "LIMIT" and STALE_LIMIT_CANCEL_SECONDS > 0 and status in ("EXECUTED", "DRY_RUN_SENT"):
-        state.schedule_limit_cancel(msg_id, symbol, time.time() + STALE_LIMIT_CANCEL_SECONDS)
     detail_line = f"\nShark response: {resp_preview}" if resp_preview else ""
     shark_order_id = None
+    shark_client_order_id = None
     shark_lev = None
     locked_margin = None
     if res["ok"] and res["mode"] == "LIVE":
@@ -525,6 +524,8 @@ async def process_signal_post(
             rd = json.loads(res["response_text"])
             if isinstance(rd, dict) and rd.get("id") is not None:
                 shark_order_id = str(rd.get("id"))
+                if rd.get("clientOrderId"):
+                    shark_client_order_id = str(rd["clientOrderId"])
                 lev = rd.get("leverage")
                 if isinstance(lev, (int, float)):
                     shark_lev = float(lev)
@@ -538,6 +539,13 @@ async def process_signal_post(
                 )
         except ValueError:
             pass
+    if ORDER_TYPE == "LIMIT" and STALE_LIMIT_CANCEL_SECONDS > 0 and status in ("EXECUTED", "DRY_RUN_SENT"):
+        state.schedule_limit_cancel(
+            msg_id,
+            symbol,
+            time.time() + STALE_LIMIT_CANCEL_SECONDS,
+            client_order_id=shark_client_order_id,
+        )
     if status in ("EXECUTED", "DRY_RUN_SENT"):
         state.record_trade(
             message_id=msg_id,
@@ -1054,8 +1062,11 @@ async def run_live() -> None:
                     for row in due_rows:
                         mid = int(row["message_id"])
                         sym = str(row["symbol"])
-                        res = await asyncio.to_thread(send_cancel_order, sym)
-                        if res["ok"]:
+                        cid = row["client_order_id"] if "client_order_id" in row.keys() else None
+                        res = await asyncio.to_thread(cancel_unfilled_limit_order, sym, cid)
+                        if res["ok"] and res.get("skipped"):
+                            c_status = str(res.get("skip_status") or "SKIPPED_POSITION_OPEN")
+                        elif res["ok"]:
                             c_status = "DRY_RUN_CANCELLED" if res["mode"] == "DRY_RUN" else "CANCELLED"
                         else:
                             c_status = "CANCEL_FAILED"

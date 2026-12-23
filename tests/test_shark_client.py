@@ -139,3 +139,72 @@ def test_move_sl_to_cost_rejects_no_position_and_past_market(monkeypatch):
     res_past = shark_client.move_sl_to_cost("SOLUSDT", "BUY")
     assert res_past["ok"] is False
     assert "market_below_entry" in res_past["reason"]
+
+
+def test_cancel_unfilled_limit_skips_when_position_open(monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("ALLOWED_SYMBOLS", "")
+    monkeypatch.setenv("SHARK_API_KEY", "k")
+    monkeypatch.setenv("SHARK_API_SECRET", "s")
+
+    def fake_signed(method, endpoint, payload=None, timeout_s=10.0):
+        if endpoint == "/v1/positions/OPEN":
+            return [{"contractPair": "NVDAUSDT", "positionType": "SHORT", "entryPrice": 140.0}]
+        raise AssertionError(f"Should not cancel when open position exists: {endpoint}")
+
+    monkeypatch.setattr(shark_client, "_signed_request", fake_signed)
+    res = shark_client.cancel_unfilled_limit_order("NVDAUSDT", "cid-1")
+    assert res["ok"] is True
+    assert res["skipped"] is True
+    assert res["skip_status"] == "SKIPPED_POSITION_OPEN"
+
+
+def test_cancel_unfilled_limit_deletes_only_unfilled_entry(monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("ALLOWED_SYMBOLS", "")
+    monkeypatch.setenv("SHARK_API_KEY", "k")
+    monkeypatch.setenv("SHARK_API_SECRET", "s")
+
+    calls = []
+
+    def fake_signed(method, endpoint, payload=None, timeout_s=10.0):
+        calls.append((method, endpoint, payload))
+        if endpoint == "/v1/positions/OPEN":
+            return []
+        if endpoint == "/v1/order/open-orders":
+            return [
+                {
+                    "symbol": "ZECUSDT",
+                    "type": "LIMIT",
+                    "placeType": "ORDER_FORM",
+                    "subType": None,
+                    "clientOrderId": "zec-entry-cid",
+                },
+                {
+                    "symbol": "ZECUSDT",
+                    "type": "STOP_MARKET",
+                    "placeType": "POSITION",
+                    "subType": "STOP_LOSS",
+                    "clientOrderId": "zec-sl-cid",
+                },
+            ]
+        if endpoint == "/v1/order/delete-order":
+            return {"deleted": payload["clientOrderId"]}
+        return {}
+
+    monkeypatch.setattr(shark_client, "_signed_request", fake_signed)
+    res = shark_client.cancel_unfilled_limit_order("ZECUSDT", "zec-entry-cid")
+    assert res["ok"] is True
+    assert res["skipped"] is False
+    assert res["clientOrderId"] == "zec-entry-cid"
+    assert calls[-1] == ("DELETE", "/v1/order/delete-order", {"clientOrderId": "zec-entry-cid"})
+
+
+def test_cancel_unfilled_limit_fails_safe_without_api_creds(monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.delenv("SHARK_API_KEY", raising=False)
+    monkeypatch.delenv("SHARK_API_SECRET", raising=False)
+
+    res = shark_client.cancel_unfilled_limit_order("XRPUSDT", "cid-2")
+    assert res["ok"] is False
+    assert res["error"] == "missing_shark_api_credentials"
